@@ -112,7 +112,9 @@ class LayoutIO {
             let [success, contents, _] = file.load_contents(null);
 
             if (success) {
-                let jsonData = JSON.parse(contents);
+                // load_contents() returns a Uint8Array on newer GJS; decode it explicitly
+                let text = (typeof contents === 'string') ? contents : new TextDecoder().decode(contents);
+                let jsonData = JSON.parse(text);
 
                 // Create and load the layout tree
                 let layout = new NodeTree.LayoutNode().fromJSON(jsonData);
