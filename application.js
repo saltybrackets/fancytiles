@@ -6,10 +6,10 @@ const SignalManager = imports.misc.signalManager;
 const St = imports.gi.St;
 
 const { DefaultColors } = require('./drawing');
+const { DragSession } = require('./drag-session');
 const { GridEditor } = require('./grid-editor');
 const { LayoutIO } = require('./io-utils');
 const { LayoutNode } = require('./node_tree');
-const { WindowSnapper } = require('./window-snapper');
 
 // a hardcoded layout for 2x2 layout as default
 const LayoutOf2x2 = new LayoutNode(0, [
@@ -75,7 +75,7 @@ function mapModifierSettingToModifierType(modifierSetting) {
             return [Clutter.ModifierType.SUPER_MASK, Clutter.ModifierType.MOD4_MASK];
         case 'SHIFT':
             return [Clutter.ModifierType.SHIFT_MASK];
-        default:            
+        default:
             return [];
     }
 }
@@ -93,14 +93,14 @@ function parseRgbColorToRgba(rgbColor) {
     return { r: 0, g: 1, b: 0, a: 1 };
 }
 
-// The application class is only constructed once and is the main entry 
+// The application class is only constructed once and is the main entry
 // of the extension.
 class Application {
     // the active grid editor
     #gridEditor = null;
 
-    // the active window snappers for each monitor
-    #windowSnappers = [];
+    // the active drag session, if any (null between drags)
+    #dragSession = null;
 
     #layoutIO;
 
@@ -138,15 +138,14 @@ class Application {
             this.#gridEditor = null;
         }
 
-        // Destroy all window snappers
-        for (let snapper of this.#windowSnappers) {
-            snapper.destroy();
+        if (this.#dragSession) {
+            this.#dragSession.finish();
+            this.#dragSession = null;
         }
-        this.#windowSnappers = [];
     }
 
     #loadThemeColors() {
-        // hidden element to fetch the styling    
+        // hidden element to fetch the styling
         let stylingActor = new St.DrawingArea({
             style_class: 'tile-preview tile-hud',
             visible: false
@@ -166,10 +165,10 @@ class Application {
         let borderColor = stylingActor.get_theme_node().get_border_color(St.Side.TOP);
         if (borderColor) {
             this.#colors.border = {
-                r: borderColor.red / 255,
-                g: borderColor.green / 255,
-                b: borderColor.blue / 255,
-                a: borderColor.alpha / 255
+                r: borderColor.red / 128,
+                g: borderColor.green / 128,
+                b: borderColor.blue / 128,
+                a: borderColor.alpha / 128
             };
         }
 
@@ -199,7 +198,7 @@ class Application {
     }
 
     #enableHotkey() {
-        this.#disableHotkey();        
+        this.#disableHotkey();
         Main.keybindingManager.addHotKey('fancytiles', this.#settings.settingsData.hotkey.value, this.#toggleEditor.bind(this));
     }
 
@@ -252,12 +251,15 @@ class Application {
             this.#loadPresets();
         }
 
+        const showGuideLines = this.#settings.settingsData.showGuideLines.value;
+
         this.#gridEditor = new GridEditor(
             displayIdx,
             layout,
             this.#colors,
             this.#closeEditor.bind(this),
-            this.#presets
+            this.#presets,
+            showGuideLines
         );
     }
 
@@ -284,37 +286,51 @@ class Application {
     }
 
     #connectWindowGrabs() {
-        // start snapping when the user starts moving a window
-        this.#signals.connect(global.display, 'grab-op-begin', (display, screen, window, op) => {
-            if (op === Meta.GrabOp.MOVING && window.window_type === Meta.WindowType.NORMAL) {                                
-                // reload styling
-                this.#loadThemeColors();
-                const enableSnappingModifiers = mapModifierSettingToModifierType(this.#settings.settingsData.enableSnappingModifiers.value);
-                
-                // Create WindowSnapper for each monitor
-                const nMonitors = global.display.get_n_monitors();
-                for (let i = 0; i < nMonitors; i++) {
-                    const layout = this.#readOrCreateLayoutForDisplay(i, LayoutOf2x2);
-                    const snapper = new WindowSnapper(i, layout, window, enableSnappingModifiers);
-                    this.#windowSnappers.push(snapper);
-                }
-            }
-            return Clutter.EVENT_PROPAGATE;
-        });
+        this.#signals.connect(global.display, 'grab-op-begin',
+            (display, screen, window, op) => this.#onGrabBegin(window, op));
+        this.#signals.connect(global.display, 'grab-op-end',
+            (display, screen, window, op) => this.#onGrabEnd(window, op));
+    }
 
-        // stop snapping when the user stops moving a window
-        this.#signals.connect(global.display, 'grab-op-end', (display, screen, window, op) => {
-            if (op === Meta.GrabOp.MOVING && window.window_type === Meta.WindowType.NORMAL) {
-                // Finalize and destroy all window snappers
-                for (let snapper of this.#windowSnappers) {
-                    snapper.finalize();
-                    snapper.destroy();
-                }
-                this.#windowSnappers = [];
-            }
-            return Clutter.EVENT_PROPAGATE;
+    #onGrabBegin(window, op) {
+        if (op !== Meta.GrabOp.MOVING || window.window_type !== Meta.WindowType.NORMAL) return;
+
+        // A grab-begin while a session is alive is our own restart landing.
+        if (this.#dragSession) {
+            this.#dragSession.onGrabRestart(window);
+            return;
+        }
+
+        // Fresh drag.
+        this.#loadThemeColors();
+        this.#dragSession = new DragSession({
+            window,
+            layoutFor: (i) => this.#readOrCreateLayoutForDisplay(i, LayoutOf2x2.clone()),
+            options: this.#snapshotDragOptions(),
         });
+    }
+
+    #onGrabEnd(window, op) {
+        if (!this.#dragSession) return;
+        if (op !== Meta.GrabOp.MOVING || window.window_type !== Meta.WindowType.NORMAL) return;
+
+        if (this.#dragSession.tryRestart()) return;  // session continues
+
+        this.#dragSession.finish();
+        this.#dragSession = null;
+    }
+
+    #snapshotDragOptions() {
+        const s = this.#settings.settingsData;
+        return {
+            enableSnappingModifiers: mapModifierSettingToModifierType(s.enableSnappingModifiers.value),
+            enableMultiSnappingModifiers: mapModifierSettingToModifierType(s.enableMultiSnappingModifiers.value),
+            mergeAdjacentOnHover: s.mergeAdjacentOnHover.value,
+            mergingRadius: s.mergingRadius.value,
+            activateWithNonPrimaryButton: s.activateWithNonPrimaryButton.value,
+            autoStartSnapping: s.autoStartSnapping.value,
+        };
     }
 }
 
-module.exports = { Application, LayoutOf2x2 }; 
+module.exports = { Application, LayoutOf2x2 };
